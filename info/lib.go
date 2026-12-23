@@ -53,6 +53,8 @@ var (
 
 	registrationAPIPath  = "api/v1/register"
 	LicenseIssuerAPIPath = "api/v1/license/issue"
+
+	licenseIssuerV2APIPath = "api/v2/akp.contract.v2.LicenseService/IssueLicense"
 )
 
 func Features() []string {
@@ -102,6 +104,15 @@ func LicenseIssuerAPIEndpoint(override ...string) (string, error) {
 		return "", err
 	}
 	u.Path = path.Join(u.Path, LicenseIssuerAPIPath)
+	return u.String(), nil
+}
+
+func LicenseIssuerV2APIEndpoint(override ...string) (string, error) {
+	u, err := APIServerAddress(override...)
+	if err != nil {
+		return "", err
+	}
+	u.Path = path.Join(u.Path, licenseIssuerV2APIPath)
 	return u.String(), nil
 }
 
