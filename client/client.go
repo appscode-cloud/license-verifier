@@ -31,6 +31,7 @@ import (
 	"go.bytebuilders.dev/license-verifier/info"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/klog/v2"
 	"moul.io/http2curl/v2"
@@ -38,6 +39,7 @@ import (
 
 type Client struct {
 	url        string
+	v2URL      string
 	token      string
 	clusterUID string
 	caCert     []byte
@@ -50,8 +52,13 @@ func NewClient(baseURL, token, clusterUID string, caCert []byte, insecureSkipVer
 	if err != nil {
 		return nil, err
 	}
+	v2URL, err := info.LicenseIssuerV2APIEndpoint(baseURL)
+	if err != nil {
+		return nil, err
+	}
 	c := &Client{
 		url:        u,
+		v2URL:      v2URL,
 		token:      token,
 		clusterUID: clusterUID,
 		caCert:     caCert,
@@ -74,22 +81,97 @@ func NewClient(baseURL, token, clusterUID string, caCert []byte, insecureSkipVer
 	return c, nil
 }
 
+type issueLicenseRequest struct {
+	Cluster  string   `json:"cluster"`
+	Features []string `json:"features"`
+}
+
 func (c *Client) AcquireLicense(features []string) ([]byte, *v1alpha1.Contract, error) {
-	opts := struct {
-		Cluster  string   `json:"cluster"`
-		Features []string `json:"features"`
-	}{
+	data, err := json.Marshal(issueLicenseRequest{
 		Cluster:  c.clusterUID,
 		Features: features,
-	}
-	data, err := json.Marshal(opts)
+	})
 	if err != nil {
 		return nil, nil, err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, c.url, bytes.NewReader(data))
+	status, body, err := c.post(c.v2URL, data)
 	if err != nil {
 		return nil, nil, err
+	}
+	// A platform older than the v2 API has only the v1 route.
+	if status == http.StatusNotFound && !isConnectError(body) {
+		return c.acquireLicenseV1(data)
+	}
+	if status != http.StatusOK {
+		return nil, nil, responseError(status, body)
+	}
+
+	var out struct {
+		License struct {
+			ContractID string      `json:"contractId"`
+			StartTime  metav1.Time `json:"startTime"`
+			ExpiryTime metav1.Time `json:"expiryTime"`
+			License    []byte      `json:"license"`
+		} `json:"license"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, nil, err
+	}
+	var contract *v1alpha1.Contract
+	if out.License.ContractID != "" {
+		contract = &v1alpha1.Contract{
+			ID:              out.License.ContractID,
+			StartTimestamp:  out.License.StartTime,
+			ExpiryTimestamp: out.License.ExpiryTime,
+		}
+	}
+	return out.License.License, contract, nil
+}
+
+func (c *Client) acquireLicenseV1(data []byte) ([]byte, *v1alpha1.Contract, error) {
+	status, body, err := c.post(c.url, data)
+	if err != nil {
+		return nil, nil, err
+	}
+	if status != http.StatusOK {
+		return nil, nil, responseError(status, body)
+	}
+
+	lc := struct {
+		Contract *v1alpha1.Contract `json:"contract,omitempty"`
+		License  []byte             `json:"license"`
+	}{}
+	if err := json.Unmarshal(body, &lc); err != nil {
+		return nil, nil, err
+	}
+	return lc.License, lc.Contract, nil
+}
+
+// isConnectError tells an error of the v2 method, which has a code, from the 404 of a missing route.
+func isConnectError(body []byte) bool {
+	var e struct {
+		Code string `json:"code"`
+	}
+	return json.Unmarshal(body, &e) == nil && e.Code != ""
+}
+
+func responseError(status int, body []byte) error {
+	return apierrors.NewGenericServerResponse(
+		status,
+		http.MethodPost,
+		schema.GroupResource{Group: licenses.GroupName, Resource: "License"},
+		"",
+		string(body),
+		0,
+		false,
+	)
+}
+
+func (c *Client) post(url string, data []byte) (int, []byte, error) {
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.userAgent != "" {
@@ -113,36 +195,16 @@ func (c *Client) AcquireLicense(features []string) ([]byte, *v1alpha1.Contract, 
 				klog.Errorln(string(encodeCertPEM(cert)))
 			}
 		}
-		return nil, nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close() // nolint:errcheck
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, nil, err
+		return 0, nil, err
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, apierrors.NewGenericServerResponse(
-			resp.StatusCode,
-			http.MethodPost,
-			schema.GroupResource{Group: licenses.GroupName, Resource: "License"},
-			"",
-			string(body),
-			0,
-			false,
-		)
-	}
-
-	lc := struct {
-		Contract *v1alpha1.Contract `json:"contract,omitempty"`
-		License  []byte             `json:"license"`
-	}{}
-	err = json.Unmarshal(body, &lc)
-	if err != nil {
-		return nil, nil, err
-	}
-	return lc.License, lc.Contract, nil
+	return resp.StatusCode, body, nil
 }
 
 func encodeCertPEM(cert *x509.Certificate) []byte {
